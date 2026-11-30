@@ -22,13 +22,14 @@ const MetricNamespace = "version_checker"
 type Metrics struct {
 	log *logrus.Entry
 
-	registry                ctrmetrics.RegistererGatherer
-	containerImageVersion   *prometheus.GaugeVec
-	containerImageChecked   *prometheus.GaugeVec
-	containerImageDuration  *prometheus.GaugeVec
-	containerImageErrors    *prometheus.CounterVec
-	containerImageTimestamp *prometheus.GaugeVec
-	containerImageAvailable *prometheus.GaugeVec
+	registry                 ctrmetrics.RegistererGatherer
+	containerImageVersion    *prometheus.GaugeVec
+	containerImageChecked    *prometheus.GaugeVec
+	containerImageDuration   *prometheus.GaugeVec
+	containerImageErrors     *prometheus.CounterVec
+	containerImageTimestamp  *prometheus.GaugeVec
+	containerImageAvailable  *prometheus.GaugeVec
+	containerImageIncomplete *prometheus.GaugeVec
 
 	// Kubernetes version metric
 	kubernetesVersion *prometheus.GaugeVec
@@ -116,20 +117,31 @@ func New(log *logrus.Entry, reg ctrmetrics.RegistererGatherer, cache k8sclient.R
 			"namespace", "pod", "container", "container_type", "image",
 		},
 	)
+	containerImageIncomplete := promauto.With(reg).NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: MetricNamespace,
+			Name:      "tag_list_incomplete",
+			Help:      "Whether the last upstream tag listing could not be retrieved in full (1) or completed (0)",
+		},
+		[]string{
+			"namespace", "pod", "container", "container_type", "image",
+		},
+	)
 
 	return &Metrics{
 		log:   log.WithField("module", "metrics"),
 		cache: cache,
 
-		registry:                reg,
-		containerImageVersion:   containerImageVersion,
-		containerImageDuration:  containerImageDuration,
-		containerImageChecked:   containerImageChecked,
-		containerImageErrors:    containerImageErrors,
-		kubernetesVersion:       kubernetesVersion,
-		containerImageTimestamp: containerImageTimestamp,
-		containerImageAvailable: containerImageAvailable,
-		roundTripper:            NewRoundTripper(reg),
+		registry:                 reg,
+		containerImageVersion:    containerImageVersion,
+		containerImageDuration:   containerImageDuration,
+		containerImageChecked:    containerImageChecked,
+		containerImageErrors:     containerImageErrors,
+		kubernetesVersion:        kubernetesVersion,
+		containerImageTimestamp:  containerImageTimestamp,
+		containerImageAvailable:  containerImageAvailable,
+		containerImageIncomplete: containerImageIncomplete,
+		roundTripper:             NewRoundTripper(reg),
 	}
 }
 
@@ -173,6 +185,7 @@ func (m *Metrics) RemoveImage(namespace, pod, container, containerType string) {
 	total += m.containerImageErrors.DeletePartialMatch(labels)
 	total += m.containerImageTimestamp.DeletePartialMatch(labels)
 	total += m.containerImageAvailable.DeletePartialMatch(labels)
+	total += m.containerImageIncomplete.DeletePartialMatch(labels)
 
 	m.log.Infof("Removed %d metrics for image %s/%s/%s (%s)", total, namespace, pod, container, containerType)
 }
@@ -198,6 +211,9 @@ func (m *Metrics) RemovePod(namespace, pod string) {
 		buildPodPartialLabels(namespace, pod),
 	)
 	total += m.containerImageAvailable.DeletePartialMatch(
+		buildPodPartialLabels(namespace, pod),
+	)
+	total += m.containerImageIncomplete.DeletePartialMatch(
 		buildPodPartialLabels(namespace, pod),
 	)
 
@@ -280,6 +296,34 @@ func (m *Metrics) ImageAvailable(namespace, pod, container, containerType, image
 	}
 
 	m.containerImageAvailable.With(
+		buildLastUpdatedLabels(namespace, pod, container, containerType, imageURL),
+	).Set(value)
+}
+
+// ImageLookupIncomplete records whether the most recent upstream tag listing for
+// the container could be retrieved in full. A value of 1 means the listing was
+// interrupted and the reported version reflects the last confirmed state rather
+// than a fresh, complete query.
+func (m *Metrics) ImageLookupIncomplete(namespace, pod, container, containerType, imageURL string, incomplete bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.PodExists(context.Background(), namespace, pod) {
+		m.log.WithField("metric", "ImageLookupIncomplete").Warnf("pod %s/%s not found, not registering incomplete tag list", namespace, pod)
+		return
+	}
+
+	// Ensure we don't leave stale series behind if the image label changes.
+	m.containerImageIncomplete.DeletePartialMatch(
+		buildContainerPartialLabels(namespace, pod, container, containerType),
+	)
+
+	value := 0.0
+	if incomplete {
+		value = 1.0
+	}
+
+	m.containerImageIncomplete.With(
 		buildLastUpdatedLabels(namespace, pod, container, containerType, imageURL),
 	).Set(value)
 }

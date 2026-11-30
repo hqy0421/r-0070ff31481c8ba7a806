@@ -44,6 +44,13 @@ func (c *Cache) Shutdown() {
 	c.store.Flush()
 }
 
+// Peek returns the cached item for index without fetching it if absent. It is
+// used to retain the last confirmed value once it has expired, until a fresh
+// lookup completes.
+func (c *Cache) Peek(index string) (interface{}, bool) {
+	return c.store.Get(index)
+}
+
 // Get returns the cache item from the store given the index. Will populate
 // the cache if the index does not currently exist.
 func (c *Cache) Get(ctx context.Context, index string, fetchIndex string, opts *api.Options) (item interface{}, err error) {

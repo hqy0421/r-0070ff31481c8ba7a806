@@ -57,10 +57,16 @@ func (c *Client) Tags(ctx context.Context, _, repo, image string) ([]api.ImageTa
 	p := c.newPager(repo, image)
 
 	if err := p.fetchTags(ctx); err != nil {
+		// On an incomplete listing, surface the tags that were confirmed before
+		// the registry stopped responding so callers can still explain the
+		// current state, while signalling that this query did not finish.
+		if incomplete, ok := api.IsIncompleteTagList(err); ok {
+			return incomplete.Tags, err
+		}
 		return nil, err
 	}
 
-	return p.tags, nil
+	return api.DedupeTags(p.tags), nil
 }
 
 // fetchImageManifest will lookup all manifests for a tag, if it is a list.

@@ -2,6 +2,7 @@ package oci
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"runtime"
@@ -85,11 +86,15 @@ func (c *Client) Tags(ctx context.Context, host, repo, image string) ([]api.Imag
 	return c.Manifests(ctx, reg.Repo(repo, image), bareTags)
 }
 
+// Manifests resolves the given tags to full image tags. It returns the tags
+// that were confirmed along with an *api.IncompleteTagListError if any tag's
+// manifest could not be retrieved, so callers know the set is not complete.
 func (c *Client) Manifests(ctx context.Context, repo name.Repository, tags []string) (fulltags []api.ImageTag, err error) {
 	wg := sync.WaitGroup{}
 	sem := make(chan struct{}, numWorkers) // limit concurrent fetches
 	wg.Add(len(tags))
 	mu := sync.Mutex{}
+	var errs []error
 
 	// Lets lookup all the child Manifests (where applicable)
 	for _, tag := range tags {
@@ -103,6 +108,9 @@ func (c *Client) Manifests(ctx context.Context, repo name.Repository, tags []str
 			t, err := name.NewTag(repo.Name() + ":" + tag)
 			if err != nil {
 				log.Errorf("parsing Tag: %s", err)
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("tag %q: %w", tag, err))
+				mu.Unlock()
 				return
 			}
 
@@ -110,16 +118,18 @@ func (c *Client) Manifests(ctx context.Context, repo name.Repository, tags []str
 			manifest, err := c.puller.Get(ctx, t)
 			if err != nil {
 				log.Errorf("getting manifest: %s", err)
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("tag %q: %w", tag, err))
+				mu.Unlock()
 				return
 			}
-
-			// Lock when we have the data!
-			mu.Lock()
-			defer mu.Unlock()
 
 			ts, err := discoverTimestamp(manifest.Annotations)
 			if err != nil {
 				log.Errorf("Unable to discover Timestamp: %s", err)
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("tag %q: %w", tag, err))
+				mu.Unlock()
 				return
 			}
 
@@ -135,11 +145,17 @@ func (c *Client) Manifests(ctx context.Context, repo name.Repository, tags []str
 				imgidx, err := manifest.ImageIndex()
 				if err != nil {
 					log.Errorf("getting ImageIndex: %s", err)
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("tag %q: %w", tag, err))
+					mu.Unlock()
 					return
 				}
 				idxman, err := imgidx.IndexManifest()
 				if err != nil {
 					log.Errorf("getting IndexManifest: %s", err)
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("tag %q: %w", tag, err))
+					mu.Unlock()
 					return
 				}
 				for _, img := range idxman.Manifests {
@@ -155,15 +171,25 @@ func (c *Client) Manifests(ctx context.Context, repo name.Repository, tags []str
 				img, err := manifest.Image()
 				if err != nil {
 					log.Errorf("unable to collect image from manifest: %s", err)
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("tag %q: %w", tag, err))
+					mu.Unlock()
 					return
 				}
 				sha, err := img.Digest()
 				if err != nil {
 					log.Errorf("unable to collect digest from manifest: %s", err)
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("tag %q: %w", tag, err))
+					mu.Unlock()
 					return
 				}
 				baseTag.SHA = sha.String()
 			}
+
+			// Lock when we have the data!
+			mu.Lock()
+			defer mu.Unlock()
 
 			// Add it to the full tags
 			fulltags = append(fulltags, baseTag)
@@ -171,6 +197,13 @@ func (c *Client) Manifests(ctx context.Context, repo name.Repository, tags []str
 	}
 	// Wait for everything to complete!
 	wg.Wait()
+
+	// Deduplicate the confirmed tags and report any tags that could not be
+	// resolved, so callers know the resulting set is not the complete listing.
+	fulltags = api.DedupeTags(fulltags)
+	if len(errs) > 0 {
+		return fulltags, api.NewIncompleteTagListError(fulltags, errors.Join(errs...))
+	}
 
 	return fulltags, err
 }

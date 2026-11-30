@@ -105,7 +105,10 @@ func (c *Client) Tags(ctx context.Context, _, repo, image string) ([]api.ImageTa
 	for url != "" {
 		response, err := c.doRequest(ctx, url)
 		if err != nil {
-			return nil, err
+			// The listing cannot be completed, but the tags confirmed from
+			// earlier pages remain valid for explaining the current state.
+			confirmed := api.DedupeTags(tags)
+			return confirmed, api.NewIncompleteTagListError(confirmed, err)
 		}
 
 		for _, result := range response.Results {
@@ -118,7 +121,9 @@ func (c *Client) Tags(ctx context.Context, _, repo, image string) ([]api.ImageTa
 			if len(result.Timestamp) > 0 {
 				timestamp, err = time.Parse(time.RFC3339Nano, result.Timestamp)
 				if err != nil {
-					return nil, fmt.Errorf("failed to parse image timestamp: %s", err)
+					confirmed := api.DedupeTags(tags)
+					return confirmed, api.NewIncompleteTagListError(confirmed,
+						fmt.Errorf("failed to parse image timestamp: %s", err))
 				}
 			}
 
@@ -156,10 +161,12 @@ func (c *Client) Tags(ctx context.Context, _, repo, image string) ([]api.ImageTa
 			tags = append(tags, tag)
 		}
 
+		// A later page may repeat tags already seen; only the complete set is
+		// delivered, deduplicated within this query.
 		url = response.Next
 	}
 
-	return tags, nil
+	return api.DedupeTags(tags), nil
 }
 
 func (c *Client) doRequest(ctx context.Context, url string) (*TagResponse, error) {

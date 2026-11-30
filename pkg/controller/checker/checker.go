@@ -29,6 +29,11 @@ type Result struct {
 	// Available indicates whether the running image was found upstream. Nil
 	// means availability could not be determined (a lookup error occurred).
 	Available *bool
+	// Incomplete indicates that the upstream tag listing could not be
+	// retrieved in full this round. The result then reflects the last confirmed
+	// version (or the tags confirmed before the interruption), so callers can
+	// still explain the current state while knowing a newer version may exist.
+	Incomplete bool
 }
 
 func New(search search.Searcher) *Checker {
@@ -87,18 +92,35 @@ func (c *Checker) Container(ctx context.Context, log *logrus.Entry,
 
 	// Enrich the result with the creation timestamp and availability of the
 	// currently running image. This is best-effort: a lookup error must not
-	// discard the primary version-check result (availability stays unknown),
-	// while a nil image with no error means the running image was not found
-	// upstream (unavailable), leaving Timestamp as zero.
-	currentImage, err := c.search.CurrentImage(ctx, imageURL, statusSHA, currentTag)
-	if err != nil {
-		log.WithField("module", "checker").Warnf("failed to look up current image: %s", err)
-	} else {
+	// discard the primary version-check result. If the tag listing could not be
+	// completed, the lookup still resolves against the retained/confirmed tags
+	// (so the running image can be explained) and Incomplete is set below.
+	currentImage, currentErr := c.search.CurrentImage(ctx, imageURL, statusSHA, currentTag)
+	if currentErr != nil {
+		log.WithField("module", "checker").Warnf("failed to look up current image: %s", currentErr)
+	}
+	_, incompleteListing := api.IsIncompleteTagList(currentErr)
+	if incompleteListing {
+		result.Incomplete = true
+	}
+
+	switch {
+	case currentErr == nil:
+		// Complete lookup: availability is known either way.
 		available := currentImage != nil
 		result.Available = &available
+	case incompleteListing:
+		// Incomplete listing: only a positive match can be trusted. Not finding
+		// the running image says nothing while the listing is incomplete, so
+		// availability stays unknown (nil) rather than a false "unavailable".
 		if currentImage != nil {
-			result.Timestamp = currentImage.Timestamp
+			available := true
+			result.Available = &available
 		}
+	}
+
+	if currentImage != nil {
+		result.Timestamp = currentImage.Timestamp
 	}
 
 	return result, nil
@@ -132,7 +154,7 @@ func (c *Checker) handleSHA(ctx context.Context, imageURL, statusSHA string, opt
 
 func (c *Checker) handleSemver(ctx context.Context, imageURL, statusSHA, currentTag string, usingSHA bool, opts *api.Options) (*Result, error) {
 	currentImage := semver.Parse(currentTag)
-	latestImage, isLatest, err := c.isLatestSemver(ctx, imageURL, statusSHA, currentImage, opts)
+	latestImage, isLatest, incomplete, err := c.isLatestSemver(ctx, imageURL, statusSHA, currentImage, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -151,6 +173,7 @@ func (c *Checker) handleSemver(ctx context.Context, imageURL, statusSHA, current
 		LatestVersion:  latestVersion,
 		IsLatest:       isLatest,
 		ImageURL:       imageURL,
+		Incomplete:     incomplete,
 	}, nil
 }
 
@@ -160,10 +183,16 @@ func (c *Checker) isLatestOrEmptyTag(tag string) bool {
 }
 
 // isLatestSemver will return the latest image, and whether the given image is the latest.
-func (c *Checker) isLatestSemver(ctx context.Context, imageURL, currentSHA string, currentImage *semver.SemVer, opts *api.Options) (*api.ImageTag, bool, error) {
+func (c *Checker) isLatestSemver(ctx context.Context, imageURL, currentSHA string, currentImage *semver.SemVer, opts *api.Options) (*api.ImageTag, bool, bool, error) {
 	latestImage, err := c.search.LatestImage(ctx, imageURL, opts)
-	if err != nil {
-		return nil, false, err
+	_, incomplete := api.IsIncompleteTagList(err)
+	if err != nil && !incomplete {
+		return nil, false, false, err
+	}
+	if latestImage == nil {
+		// An incomplete listing that resolved no candidate cannot explain the
+		// current state; treat it like an unavailable lookup.
+		return nil, false, incomplete, err
 	}
 
 	latestImageV := semver.Parse(latestImage.Tag)
@@ -195,13 +224,17 @@ func (c *Checker) isLatestSemver(ctx context.Context, imageURL, currentSHA strin
 		}
 	}
 
-	return latestImage, isLatest, nil
+	return latestImage, isLatest, incomplete, nil
 }
 
 // isLatestSHA will return the the result of whether the given image is the latest, according to image SHA.
 func (c *Checker) isLatestSHA(ctx context.Context, imageURL, currentSHA string, opts *api.Options) (*Result, error) {
 	latestImage, err := c.search.LatestImage(ctx, imageURL, opts)
-	if err != nil {
+	_, incomplete := api.IsIncompleteTagList(err)
+	if err != nil && !incomplete {
+		return nil, err
+	}
+	if latestImage == nil {
 		return nil, err
 	}
 
@@ -232,6 +265,7 @@ func (c *Checker) isLatestSHA(ctx context.Context, imageURL, currentSHA string, 
 		LatestVersion:  latestVersion,
 		IsLatest:       isLatest,
 		ImageURL:       imageURL,
+		Incomplete:     incomplete,
 	}, nil
 }
 

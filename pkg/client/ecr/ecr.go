@@ -66,7 +66,10 @@ func (c *Client) Tags(ctx context.Context, host, repo, image string) ([]api.Imag
 	for {
 		images, err := client.DescribeImages(ctx, input)
 		if err != nil {
-			return nil, fmt.Errorf("failed to describe images: %w", err)
+			// Return what was confirmed from earlier pages alongside the
+			// incomplete-listing marker.
+			confirmed := util.TagMaptoList(tags)
+			return confirmed, api.NewIncompleteTagListError(confirmed, fmt.Errorf("failed to describe images: %w", err))
 		}
 
 		for _, img := range images.ImageDetails {

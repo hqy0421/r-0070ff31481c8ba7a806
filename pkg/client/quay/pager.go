@@ -2,6 +2,7 @@ package quay
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -41,13 +42,34 @@ func (p *pager) fetchTags(ctx context.Context) error {
 		// Fetch all image tags in this page
 		hasAdditional, err = p.fetchTagsPaged(ctx, page)
 		if err != nil {
-			return err
+			// Stop paging, but let the manifests fetched from earlier pages
+			// finish so their tags can still explain the current state.
+			p.wg.Wait()
+			confirmed := api.DedupeTags(p.tags)
+			return api.NewIncompleteTagListError(confirmed, err)
 		}
 
 		page++
 	}
 
 	p.wg.Wait()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// Hitting the page cap while the registry still reports more pages means the
+	// listing was truncated, so it is not the complete set.
+	if hasAdditional && page >= 60 {
+		return api.NewIncompleteTagListError(api.DedupeTags(p.tags),
+			fmt.Errorf("stopped after %d pages with more tags remaining", page))
+	}
+
+	// A tag whose manifest could not be fetched is dropped from the confirmed
+	// set, so the listing is not complete: report it rather than silently
+	// presenting a smaller candidate set as final.
+	if len(p.errs) > 0 {
+		return api.NewIncompleteTagListError(api.DedupeTags(p.tags), errors.Join(p.errs...))
+	}
 
 	return nil
 }

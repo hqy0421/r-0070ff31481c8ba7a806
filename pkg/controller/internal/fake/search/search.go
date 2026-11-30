@@ -40,6 +40,24 @@ func (f *FakeSearch) With(image *api.ImageTag, err error) *FakeSearch {
 	return f
 }
 
+// WithLatest sets the response of LatestImage only, leaving CurrentImage's
+// response untouched. This allows tests to model an incomplete selection round
+// where the latest version is retained while the current image lookup differs.
+func (f *FakeSearch) WithLatest(image *api.ImageTag, err error) *FakeSearch {
+	f.latestImageF = func() (*api.ImageTag, error) {
+		return image, err
+	}
+	return f
+}
+
+// WithCurrent sets the response of CurrentImage only.
+func (f *FakeSearch) WithCurrent(image *api.ImageTag, err error) *FakeSearch {
+	f.currentImageF = func() (*api.ImageTag, error) {
+		return image, err
+	}
+	return f
+}
+
 func (f *FakeSearch) LatestImage(context.Context, string, *api.Options) (*api.ImageTag, error) {
 	return f.latestImageF()
 }

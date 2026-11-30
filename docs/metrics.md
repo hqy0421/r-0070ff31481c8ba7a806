@@ -19,6 +19,11 @@ By default, version-checker exposes the following Prometheus metrics on `0.0.0.0
   - Value `1`: The running image (by digest or tag) still exists in the registry.
   - Value `0`: The running image was not found upstream, which can indicate the tag/digest has been deleted and future pulls may fail.
   - Not emitted when availability cannot be determined (e.g. a transient registry lookup error), to avoid false negatives.
+- `version_checker_tag_list_incomplete`: Whether this round's tag listing was cut short (e.g. a pagination request failed).
+  - Labels: `namespace`, `pod`, `container`, `container_type`, `image`
+  - Value `1`: The registry only returned part of the tag list, so version selection and monitoring used the last confirmed set rather than a complete one.
+  - Value `0`: The most recent lookup completed successfully.
+  - A `1` means the results should be treated as provisional: the displayed latest version may be stale until a later round completes.
 
 ## Kubernetes Version Metrics
 

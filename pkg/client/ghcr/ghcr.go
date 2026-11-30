@@ -70,7 +70,10 @@ func (c *Client) Tags(ctx context.Context, _, owner, repo string) ([]api.ImageTa
 	for {
 		versions, resp, err := getAllVersions(ctx, owner, "container", repo, opts)
 		if err != nil {
-			return nil, fmt.Errorf("getting versions: %w", err)
+			// Include the versions listed on earlier pages so the caller can
+			// still use them, while marking this query as incomplete.
+			confirmed := api.DedupeTags(tags)
+			return confirmed, api.NewIncompleteTagListError(confirmed, fmt.Errorf("getting versions: %w", err))
 		}
 
 		tags = append(tags, c.extractImageTags(versions)...)
@@ -82,7 +85,7 @@ func (c *Client) Tags(ctx context.Context, _, owner, repo string) ([]api.ImageTa
 		opts.Page = resp.NextPage
 	}
 
-	return tags, nil
+	return api.DedupeTags(tags), nil
 }
 
 func (c *Client) determineGetAllVersionsFunc(ctx context.Context, owner, repo string) (func(ctx context.Context, owner, pkgType, repo string, opts *github.PackageListOptions) ([]*github.PackageVersion, *github.Response, error), string, error) {

@@ -128,5 +128,12 @@ func (c *PodReconciler) checkContainer(ctx context.Context, log *logrus.Entry,
 		)
 	}
 
+	// Reflect whether this round's tag listing was complete, so monitoring can
+	// tell "not latest" from "could not check fully this time".
+	c.Metrics.ImageLookupIncomplete(pod.Namespace, pod.Name,
+		container.Name, containerType,
+		result.ImageURL, result.Incomplete,
+	)
+
 	return nil
 }

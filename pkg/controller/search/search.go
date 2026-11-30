@@ -46,6 +46,13 @@ func New(log *logrus.Entry, cacheTimeout time.Duration, versionGetter *version.V
 
 func (s *Search) Fetch(ctx context.Context, imageURL string, opts *api.Options) (any, error) {
 	latestImage, err := s.versionGetter.LatestTagFromImage(ctx, imageURL, opts)
+
+	// An incomplete listing still yields the last confirmed version, which is
+	// worth using to explain the current state, but it must not be cached as the
+	// latest: the next check must retry until a complete listing is obtained.
+	if _, incomplete := api.IsIncompleteTagList(err); incomplete {
+		return nil, err
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -53,21 +60,33 @@ func (s *Search) Fetch(ctx context.Context, imageURL string, opts *api.Options) 
 	return latestImage, nil
 }
 
-// LatestImage will get the latestImage image given an image URL and
-// options. If not found in the cache, or is too old, then will do a fresh
-// lookup and commit to the cache.
+// LatestImage will get the latest image given an image URL and options. If not
+// found in the cache, or is too old, then will do a fresh lookup and commit to
+// the cache.
+//
+// If the fresh lookup cannot be completed, the last confirmed latest image is
+// returned together with an error wrapping api.ErrIncompleteTagList. If there
+// is no previously confirmed image, the error is returned alone.
 func (s *Search) LatestImage(ctx context.Context, imageURL string, opts *api.Options) (*api.ImageTag, error) {
 	hashIndex, err := calculateHashIndex(imageURL, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	lastestImage, err := s.searchCache.Get(ctx, hashIndex, imageURL, opts)
-	if err != nil {
+	latestImage, err := s.searchCache.Get(ctx, hashIndex, imageURL, opts)
+	if err == nil {
+		return latestImage.(*api.ImageTag), nil
+	}
+
+	incomplete, ok := api.IsIncompleteTagList(err)
+	if !ok {
 		return nil, err
 	}
 
-	return lastestImage.(*api.ImageTag), nil
+	// The version layer selects from the retained/confirmed candidates when the
+	// listing is incomplete, so its latest image (if any) is the last confirmed
+	// one. It is returned alongside the incompleteness marker but not cached.
+	return incomplete.LatestImage, err
 }
 
 func (s *Search) ResolveSHAToTag(ctx context.Context, imageURL string, imageSHA string) (string, error) {
